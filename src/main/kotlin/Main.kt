@@ -1,16 +1,33 @@
 package org.ranjan.remuxer
 
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
-import java.nio.ByteBuffer
+import java.util.concurrent.TimeUnit
 
 private const val TS_PACKET_SIZE = 188
 private const val SYNC_BYTE = 0x47
 
+
+
+
+
+
+
+
+
 fun main() {
-    val tsFile = File("segments/seg_1.ts")
-    parseTs(tsFile)
+    val tsfile= File("episode1.mp4")
+    parseTs(tsfile)
+
+
 }
+
 
 fun parseTs(file: File) {
     FileInputStream(file).use { fis ->
@@ -126,4 +143,62 @@ fun parsePMT(
         streams[pid] = streamType
         i += 5 + esInfoLen
     }
+}
+
+fun fetchBrowse(token: String, visitorId: String) {
+    // Build JSON manually as string
+    val payload = """
+    {
+        "context": {
+            "client": {
+                "hl": "en-GB",
+                "gl": "NL",
+                "clientName": "MWEB",
+                "clientVersion": "2.20251222.01.00",
+                "platform": "MOBILE",
+                "osName": "Android",
+                "osVersion": "15",
+                "browserName": "Chrome Mobile Webview",
+                "browserVersion": "143.0.7499.34",
+                "deviceMake": "OPPO",
+                "deviceModel": "CPH2665",
+                "visitorData": "$visitorId",
+                "userAgent": "Mozilla/5.0 (Linux; Android 15; CPH2665 Build/AP3A.240617.008; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/143.0.7499.34 Mobile Safari/537.36",
+                "screenPixelDensity": 2,
+                "clientFormFactor": "SMALL_FORM_FACTOR",
+                "windowWidthPoints": 980,
+                "timeZone": "Asia/Calcutta",
+                "originalUrl": "https://m.youtube.com/"
+            }
+        },
+        "continuation": "$token"
+    }
+    """.trimIndent()
+
+    val client = OkHttpClient()
+    val mediaType = "application/json; charset=utf-8".toMediaType()
+    val requestBody = payload.toRequestBody(mediaType)
+
+    val request = Request.Builder()
+        .url("https://m.youtube.com/youtubei/v1/browse?prettyPrint=false")
+        .post(requestBody)
+        .addHeader("content-type", "application/json")
+        .addHeader("origin", "https://m.youtube.com")
+        .addHeader("referer", "https://m.youtube.com/")
+        .addHeader("user-agent",
+            "Mozilla/5.0 (Linux; Android 15; CPH2665 Build/AP3A.240617.008; wv) " +
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 " +
+                    "Chrome/143.0.7499.34 Mobile Safari/537.36"
+        )
+        .addHeader("x-youtube-client-name", "2")
+        .addHeader("x-youtube-client-version", "2.20251222.01.00")
+        .addHeader("x-youtube-bootstrap-logged-in", "false")
+        .addHeader("x-requested-with", "com.myapp")
+        .build()
+
+    val response=client.newCall(request).execute()
+    val file = File("nextBroswe.json")
+    // Write the JSON response to file
+    file.writeText(response.body.string())
+
 }
