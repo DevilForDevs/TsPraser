@@ -1,211 +1,159 @@
 package org.ranjan.remuxer
 
 import java.io.File
-import java.io.FileInputStream
-import java.io.FileOutputStream
 
 const val TS_PACKET_SIZE = 188
 const val SYNC_BYTE = 0x47.toByte()
-const val PAT_PID = 0x0000
+
+const val NAL_SPS = 7
+const val NAL_PPS = 8
+const val NAL_IDR = 5  // keyframe
+
+fun findStartCodes(data: ByteArray): List<Int> {
+    val positions = mutableListOf<Int>()
+    var i = 0
+    while (i < data.size - 3) {
+        if (data[i] == 0x00.toByte() && data[i + 1] == 0x00.toByte()) {
+            when {
+                data[i + 2] == 0x01.toByte() -> { positions.add(i); i += 3; continue }
+                data[i + 2] == 0x00.toByte() &&
+                        i + 3 < data.size &&
+                        data[i + 3] == 0x01.toByte() -> { positions.add(i); i += 4; continue }
+            }
+        }
+        i++
+    }
+    return positions
+}
+
+fun nalType(data: ByteArray, scPos: Int): Int {
+    val headerByte = if (data[scPos + 2] == 0x01.toByte()) scPos + 3 else scPos + 4
+    return data[headerByte].toInt() and 0x1F
+}
+
+fun extractNals(data: ByteArray): List<Pair<Int, ByteArray>> {
+    val starts = findStartCodes(data)
+    return starts.mapIndexed { idx, pos ->
+        val end = if (idx + 1 < starts.size) starts[idx + 1] else data.size
+        nalType(data, pos) to data.copyOfRange(pos, end)
+    }
+}
 
 fun main() {
     val tsFile = File("episode1.mp4")
-    val outputDir = File("playable_segments").apply { mkdirs() }
+    val bytes  = tsFile.readBytes()
 
-    println("🔍 Parsing PAT/PMT...")
-    val streamInfo = parsePatPmt(tsFile)
-    println("✅ Video PID : 0x${streamInfo.videoPid.toString(16).uppercase()}")
-    println("✅ Audio PID : 0x${streamInfo.audioPid.toString(16).uppercase()}")
-    println("✅ PMT PID   : 0x${streamInfo.pmtPid.toString(16).uppercase()}")
+    val videoPid   = 256
+    val samplesDir = File("samples").also { it.mkdirs() }
 
-    println("\n✂️  Splitting into minimum playable segments...")
-    splitIntoPlayableSegments(tsFile, outputDir, streamInfo)
-}
+    var offset        = 0
+    var currentSample = mutableListOf<Byte>()
+    var sampleIndex   = 0
+    var started       = false
 
-// ─── Data Structures ────────────────────────────────────────────────────────
+    var cachedSps: ByteArray? = null
+    var cachedPps: ByteArray? = null
 
-data class StreamInfo(
-    val pmtPid: Int,
-    val videoPid: Int,
-    val audioPid: Int,
-    val patPacket: ByteArray,   // Saved to prepend to every segment
-    val pmtPacket: ByteArray    // Saved to prepend to every segment
-)
+    while (offset + TS_PACKET_SIZE <= bytes.size && sampleIndex < 20) {
 
-// ─── Step 1: Parse PAT → PMT → PIDs ─────────────────────────────────────────
+        if (bytes[offset] != SYNC_BYTE) {
+            println("Invalid sync at $offset"); return
+        }
 
-fun parsePatPmt(file: File): StreamInfo {
-    val buffer = ByteArray(TS_PACKET_SIZE)
-    var pmtPid = -1
-    var videoPid = -1
-    var audioPid = -1
-    var patPacket = ByteArray(0)
-    var pmtPacket = ByteArray(0)
+        val pid =
+            ((bytes[offset + 1].toInt() and 0x1F) shl 8) or
+                    (bytes[offset + 2].toInt() and 0xFF)
 
-    FileInputStream(file).use { fis ->
-        while (true) {
-            val read = fis.read(buffer)
-            if (read < TS_PACKET_SIZE) break
+        if (pid != videoPid) { offset += TS_PACKET_SIZE; continue }
 
-            val packet = buffer.copyOf()
-            if (packet[0] != SYNC_BYTE) continue
+        val payloadUnitStart  = (bytes[offset + 1].toInt() and 0x40) != 0
+        val adaptationControl = (bytes[offset + 3].toInt() shr 4) and 0x03
 
-            val pid = parsePid(packet)
+        var payloadOffset = offset + 4
 
-            // ── PAT (PID 0) ──────────────────────────────────────────────────
-            if (pid == PAT_PID && pmtPid == -1) {
-                patPacket = packet.copyOf()
-                val pointerField = packet[5].toInt() and 0xFF
-                val base = 6 + pointerField          // Start of PAT table
-                // Each entry: program_number(2) + PMT_PID(2)
-                var i = base + 8                     // Skip table header (8 bytes)
-                while (i + 3 < packet.size) {
-                    val programNum = ((packet[i].toInt() and 0xFF) shl 8) or
-                            (packet[i + 1].toInt() and 0xFF)
-                    val pPid = ((packet[i + 2].toInt() and 0x1F) shl 8) or
-                            (packet[i + 3].toInt() and 0xFF)
-                    if (programNum != 0) { pmtPid = pPid; break }
-                    i += 4
-                }
-            }
+        if (adaptationControl == 2 || adaptationControl == 3) {
+            val adaptLen = bytes[payloadOffset].toInt() and 0xFF
+            payloadOffset += 1 + adaptLen
+        }
 
-            // ── PMT ──────────────────────────────────────────────────────────
-            if (pid == pmtPid && videoPid == -1) {
-                pmtPacket = packet.copyOf()
-                val pointerField = packet[5].toInt() and 0xFF
-                val base = 6 + pointerField
-                val programInfoLength = ((packet[base + 10].toInt() and 0x0F) shl 8) or
-                        (packet[base + 11].toInt() and 0xFF)
-                var i = base + 12 + programInfoLength   // Start of stream entries
+        if (adaptationControl == 0 || adaptationControl == 2) {
+            offset += TS_PACKET_SIZE; continue
+        }
 
-                while (i + 4 < 188) {
-                    val streamType = packet[i].toInt() and 0xFF
-                    val streamPid = ((packet[i + 1].toInt() and 0x1F) shl 8) or
-                            (packet[i + 2].toInt() and 0xFF)
-                    val esInfoLen  = ((packet[i + 3].toInt() and 0x0F) shl 8) or
-                            (packet[i + 4].toInt() and 0xFF)
+        if (payloadUnitStart) {
 
-                    when (streamType) {
-                        0x1B, 0x24 -> videoPid = streamPid  // H.264, H.265
-                        0x03, 0x04,
-                        0x0F, 0x11 -> if (audioPid == -1) audioPid = streamPid // MP3/AAC/AC3
+            if (started && currentSample.isNotEmpty()) {
+                val sampleBytes = currentSample.toByteArray()
+                val nals = extractNals(sampleBytes)
+
+                // Always update parameter set cache regardless of frame type
+                for ((type, nalBytes) in nals) {
+                    when (type) {
+                        NAL_SPS -> cachedSps = nalBytes
+                        NAL_PPS -> cachedPps = nalBytes
                     }
-                    i += 5 + esInfoLen
                 }
+
+                // Only process IDR (keyframe) samples
+                if (nals.any { it.first == NAL_IDR }) {
+
+                    val hasSps = nals.any { it.first == NAL_SPS }
+                    val hasPps = nals.any { it.first == NAL_PPS }
+
+                    val payload = when {
+                        (!hasSps || !hasPps) && cachedSps != null && cachedPps != null ->
+                            cachedSps!! + cachedPps!! + sampleBytes
+                        else -> sampleBytes
+                    }
+
+                    val sampleFile = File(samplesDir, "sample_$sampleIndex.h264")
+                    val frameFile  = File(samplesDir, "frame_$sampleIndex.png")
+
+                    sampleFile.writeBytes(payload)
+                    println("Saved keyframe sample_$sampleIndex (${payload.size} bytes)")
+
+                    ProcessBuilder(
+                        "ffmpeg", "-y",
+                        "-probesize", "10M",
+                        "-analyzeduration", "10M",
+                        "-i", sampleFile.absolutePath,
+                        "-frames:v", "1",
+                        frameFile.absolutePath
+                    )
+                        .inheritIO()
+                        .start()
+                        .waitFor()
+
+                    sampleIndex++
+                    if (sampleIndex >= 20) break
+
+                } else {
+                    println("  Skipped non-IDR sample (${sampleBytes.size} bytes)")
+                }
+
+                currentSample = mutableListOf()
             }
 
-            if (pmtPid != -1 && videoPid != -1 && audioPid != -1) break
-        }
-    }
+            started = true
 
-    return StreamInfo(pmtPid, videoPid, audioPid, patPacket, pmtPacket)
-}
-
-// ─── Step 2: Split on Keyframes ──────────────────────────────────────────────
-
-fun splitIntoPlayableSegments(
-    file: File,
-    outputDir: File,
-    info: StreamInfo
-) {
-    val buffer = ByteArray(TS_PACKET_SIZE)
-    var segmentIndex = 0
-    var currentSegment = mutableListOf<ByteArray>()
-    var segmentCount = 0
-    var packetCount = 0
-
-    fun flushSegment() {
-        if (currentSegment.isEmpty()) return
-        val outFile = File(outputDir, "segment_%04d.ts".format(segmentIndex++))
-        FileOutputStream(outFile).use { fos ->
-            // Every segment starts with PAT + PMT → makes it independently playable
-            fos.write(info.patPacket)
-            fos.write(info.pmtPacket)
-            currentSegment.forEach { fos.write(it) }
-        }
-        val totalBytes = info.patPacket.size + info.pmtPacket.size +
-                (currentSegment.size * TS_PACKET_SIZE)
-        println("  ✅ segment_%04d.ts → ${currentSegment.size} packets " +
-                "(%.1f KB)".format(totalBytes / 1024.0))
-        currentSegment = mutableListOf()
-        segmentCount++
-    }
-
-    FileInputStream(file).use { fis ->
-        while (true) {
-            val read = fis.read(buffer)
-            if (read < TS_PACKET_SIZE) break
-
-            val packet = buffer.copyOf()
-            if (packet[0] != SYNC_BYTE) continue
-            packetCount++
-
-            val pid = parsePid(packet)
-
-            // Skip PAT/PMT from source — we prepend fresh ones per segment
-            if (pid == PAT_PID || pid == info.pmtPid) continue
-
-            // ── Check for keyframe on video PID ──────────────────────────────
-            if (pid == info.videoPid && isKeyframe(packet)) {
-                flushSegment()           // Save previous segment
+            if (
+                bytes[payloadOffset]     == 0x00.toByte() &&
+                bytes[payloadOffset + 1] == 0x00.toByte() &&
+                bytes[payloadOffset + 2] == 0x01.toByte()
+            ) {
+                val pesHeaderLength = bytes[payloadOffset + 8].toInt() and 0xFF
+                payloadOffset += 9 + pesHeaderLength
             }
-
-            currentSegment.add(packet)
         }
+
+        if (started) {
+            for (i in payloadOffset until offset + TS_PACKET_SIZE) {
+                currentSample.add(bytes[i])
+            }
+        }
+
+        offset += TS_PACKET_SIZE
     }
 
-    flushSegment() // Save final segment
-
-    println("\n📊 Results:")
-    println("   Total TS packets : $packetCount")
-    println("   Segments created : $segmentCount")
-    println("   Avg packets/seg  : ${if (segmentCount > 0) packetCount / segmentCount else 0}")
+    println("Done — extracted $sampleIndex keyframes")
 }
-
-// ─── Helpers ─────────────────────────────────────────────────────────────────
-
-fun parsePid(packet: ByteArray): Int =
-    ((packet[1].toInt() and 0x1F) shl 8) or (packet[2].toInt() and 0xFF)
-
-fun isKeyframe(packet: ByteArray): Boolean {
-    val adaptationFieldControl = (packet[3].toInt() shr 4) and 0x03
-
-    // ── Method 1: random_access_indicator in adaptation field ─────────────
-    if (adaptationFieldControl == 0x02 || adaptationFieldControl == 0x03) {
-        val adaptationFieldLength = packet[4].toInt() and 0xFF
-        if (adaptationFieldLength > 0) {
-            val randomAccessIndicator = (packet[5].toInt() shr 6) and 0x01
-            if (randomAccessIndicator == 1) return true
-        }
-    }
-
-    // ── Method 2: PES header + IDR NAL unit start code ───────────────────
-    val payloadStart = (packet[1].toInt() and 0x40) != 0   // payload_unit_start_indicator
-    if (!payloadStart) return false
-
-    val payloadOffset = when (adaptationFieldControl) {
-        0x03 -> 5 + (packet[4].toInt() and 0xFF)  // Adaptation + payload
-        else -> 4                                   // Payload only
-    }
-
-    if (payloadOffset + 9 >= packet.size) return false
-
-    // PES start code: 0x000001
-    val isPes = packet[payloadOffset] == 0x00.toByte() &&
-            packet[payloadOffset + 1] == 0x00.toByte() &&
-            packet[payloadOffset + 2] == 0x01.toByte()
-
-    if (!isPes) return false
-
-    // Scan for H.264 IDR NAL (0x00 0x00 0x01 0x65)
-    for (i in payloadOffset until packet.size - 4) {
-        if (packet[i]     == 0x00.toByte() &&
-            packet[i + 1] == 0x00.toByte() &&
-            packet[i + 2] == 0x01.toByte() &&
-            (packet[i + 3].toInt() and 0x1F) == 5) {  // NAL type 5 = IDR
-            return true
-        }
-    }
-    return false
-}
-
