@@ -26,8 +26,6 @@ class PESPacket(
     var payloadSize: Int = 0
         private set
     val completeSampleData = ByteArrayOutputStream()
-    var isKeyFrame: Boolean = false
-        private set
 
 
 
@@ -339,7 +337,7 @@ class PESPacket(
             )
     }
 
-    fun detectH264KeyFrame() {
+    fun isKeyFrame() : Boolean{
 
         val data = completeSampleData.toByteArray()
 
@@ -385,13 +383,13 @@ class PESPacket(
                 data[nalHeaderIndex].toInt() and 0x1F
 
             if (nalType == 5) {
-                isKeyFrame = true
-                return
+
+                return true
             }
 
             i = nalHeaderIndex + 1
         }
 
-        isKeyFrame = false
+        return false
     }
 }

@@ -27,61 +27,59 @@ fun main() {
             return
         }
 
-        repeat(10) { index ->
-
-            println()
-            println("========== PES ${index + 1} ==========")
+        repeat(10000) { index ->
 
             val samp =
                 parser.getNextPes(videoStream.pid)
 
             if (samp == null) {
-                println("No PES found")
+                println("No more samples")
                 return@repeat
             }
 
-            samp.printDetails()
-
-            // -----------------------------------------
-            // Write this PES's H.264 payload
-            // -----------------------------------------
-
-            val h264File =
-                File("video$index.h264")
-
-            h264File.outputStream().use { output ->
-
-                samp.completeSampleData.writeTo(output)
+            if (!samp.isKeyFrame()) {
+                return@repeat
             }
 
-            println(
-                "H.264 file: ${h264File.absolutePath}"
+            // -----------------------------
+            // Write RAW H.264
+            // -----------------------------
+
+            val dir= File("frames")
+            dir.mkdir()
+            val h264File =
+                File("${dir.name}/keyframe$index.h264")
+
+            h264File.writeBytes(
+                samp.completeSampleData.toByteArray()
             )
 
-            println(
-                "H.264 size: ${h264File.length()} bytes"
-            )
-
-            // -----------------------------------------
-            // Extract image using FFmpeg
-            // -----------------------------------------
+            // -----------------------------
+            // FFmpeg output PNG
+            // -----------------------------
 
             val imageFile =
-                File("frame$index.png")
+                File("${dir.name}/keyframe$index.png")
 
             val process =
                 ProcessBuilder(
                     "ffmpeg",
                     "-y",
+
                     "-f", "h264",
-                    "-i", h264File.absolutePath,
-                    "-frames:v", "1",
+
+                    "-i",
+                    h264File.absolutePath,
+
+                    "-frames:v",
+                    "1",
+
                     imageFile.absolutePath
                 )
                     .redirectErrorStream(true)
                     .start()
 
-            val ffmpegOutput =
+            val output =
                 process.inputStream
                     .bufferedReader()
                     .readText()
@@ -91,18 +89,19 @@ fun main() {
 
             if (exitCode == 0) {
 
+                h264File.delete()
                 println(
-                    "Frame extracted: ${imageFile.absolutePath}"
+                    "Created ${imageFile.name} " +
+                            "(${imageFile.length()} bytes)"
                 )
 
             } else {
 
                 println(
-                    "FFmpeg failed for PES ${index + 1}"
+                    "FFmpeg failed for keyframe $index"
                 )
-                h264File.delete()
 
-                println(ffmpegOutput)
+                println(output)
             }
         }
     }
