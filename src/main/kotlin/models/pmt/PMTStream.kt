@@ -1,6 +1,7 @@
 package models.pmt
 
 import models.PESPacket
+import models.TSPacketHeader
 import parser.readTsPacketHeader
 import java.io.RandomAccessFile
 
@@ -10,6 +11,8 @@ class PMTStream(
     val codec: String? = null
 ){
     private var lastRetrivedSampleOffset=0L
+    private var currentPes: PESPacket? = null
+    var totalSampleCount=0
     fun getNextSample(reader: RandomAccessFile): PESPacket?{
         var requiredPes: PESPacket?=null
         reader.seek(lastRetrivedSampleOffset)
@@ -79,4 +82,45 @@ class PMTStream(
         return requiredPes
 
     }
+
+    fun processTsPacket(
+        reader: RandomAccessFile,
+        header: TSPacketHeader
+    ) {
+
+        // New PES
+        if (header.payloadUnitStartIndicator) {
+
+            // Previous PES is now complete
+            currentPes?.let {
+                collectInfo(it)
+            }
+
+            currentPes =
+                PESPacket.getPacket(reader, header)
+
+            return
+        }
+
+        // Continuation packet
+        val pes = currentPes ?: return
+
+        val payloadOffset =
+            header.payloadOffset ?: return
+
+        reader.seek(payloadOffset)
+
+        val data = ByteArray(header.payloadSize)
+
+        reader.readFully(data)
+
+        pes.completeSampleData.write(data)
+    }
+
+    fun collectInfo(pesPacket: PESPacket){
+        totalSampleCount++
+
+    }
+
+
 }

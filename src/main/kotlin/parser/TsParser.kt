@@ -87,4 +87,27 @@ class TsParser(
             "Could not find valid MPEG-TS packet alignment"
         )
     }
+
+    fun runSamplesScan(){
+        reader.seek(whereTsPacketsBegins)
+        val streamsByPid =
+            pmts
+                .flatMap { it.streams }
+                .associateBy { it.pid }
+        while (reader.filePointer + 188 <= reader.length()) {
+
+            val packetOffset = reader.filePointer
+
+            val header = readTsPacketHeader(reader)
+                ?: run {
+                    reader.seek(packetOffset + 188)
+                    continue
+                }
+
+            val stream = streamsByPid[header.pid]
+
+            stream?.processTsPacket(reader, header)
+            reader.seek(packetOffset + 188)
+        }
+    }
 }
