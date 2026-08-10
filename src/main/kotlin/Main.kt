@@ -16,8 +16,15 @@ fun main() {
 
     parser.parse()
     parser.runSamplesScan()
-    for (i in parser.pmts[0].streams){
-        println(i.totalSampleCount)
+    for (stream in parser.pmts[0].streams) {
+
+        println(
+            "PID=${stream.pid} " +
+                    "codec=${stream.codec} " +
+                    "samples=${stream.totalSampleCount} " +
+                    "sttsEntries=${stream.stts.size}"
+        )
+
     }
 
     /*val videoStream =
